@@ -1,16 +1,19 @@
 #pragma once
 
 #include "NoteView.h"
+#include "Settings.h"
 #include "Vault.h"
 
 #include <QMainWindow>
 
 class Navigator;
 class QLabel;
+class QDockWidget;
 class QListWidget;
 class QPushButton;
 class QStackedWidget;
 class QTabWidget;
+class QToolBar;
 class QToolButton;
 
 class MainWindow : public QMainWindow
@@ -26,6 +29,8 @@ protected:
 private:
     void buildUi();
     void buildMenus();
+    void buildRibbon();
+    void updateRibbonIcons();
 
     // vaults
     void showVaultMenu();
@@ -41,8 +46,17 @@ private:
     void openLink(const QString &name);
     void newNote();
     void newFolder();
-    void openDailyNote();
+    void openPreferences();
+    void applyPreferences(const Settings::Values &v);
+    void applyToViews();
+    void setViewMode(NoteView::Mode mode);
+    ViewOptions viewOptions() const;
     void quickSwitcher();
+    void renameEntry(const QString &path);            // asks for a name
+    bool renameTo(const QString &path, const QString &newName);
+    void duplicateEntry(const QString &path);
+    void deleteEntry(const QString &path);
+    bool saveViewsUnder(const QString &path);         // Save/Discard/Cancel for open notes at/under path
     void closeTab(int index);
     void cycleTab(int delta);
     bool maybeSave(NoteView *view);     // asks Save / Discard / Cancel; false = cancelled
@@ -69,12 +83,20 @@ private:
     QWidget *m_empty = nullptr;
     QLabel *m_emptyTitle = nullptr;
     QLabel *m_emptyHint = nullptr;
-    QPushButton *m_emptyOpen = nullptr;
-    QPushButton *m_emptyCreate = nullptr;
+    QWidget *m_emptyCards = nullptr;
     QListWidget *m_backlinks = nullptr;
     QLabel *m_words = nullptr;
 
-    NoteView::Mode m_mode = NoteView::Mode::Split;
-    bool m_dark = true;
-    bool m_autosave = false;
+    Settings::Values m_cfg;
+    NoteView::Mode m_mode = NoteView::Mode::EditorOnly;
+    QAction *m_darkAct = nullptr;
+    QAction *m_lightAct = nullptr;
+    QAction *m_autosaveAct = nullptr;
+    QAction *m_sideAct = nullptr;
+    QAction *m_ribbonNote = nullptr;
+    QAction *m_ribbonFolder = nullptr;
+    QAction *m_ribbonFind = nullptr;
+    QToolBar *m_ribbon = nullptr;
+    QDockWidget *m_files = nullptr;
+    QAction *m_modeActs[3] = {nullptr, nullptr, nullptr};   // editor only, split, preview only
 };

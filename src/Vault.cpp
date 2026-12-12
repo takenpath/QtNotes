@@ -5,6 +5,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QSaveFile>
 
 Vault::Vault(QObject *parent) : QObject(parent) {}
 
@@ -126,4 +127,47 @@ QString Vault::createNote(const QString &name, const QString &dir)
 QString Vault::relativePath(const QString &path) const
 {
     return QDir(m_root).relativeFilePath(path);
+}
+
+QStringList Vault::rewriteLinks(const QString &oldName, const QString &newName,
+                                const QStringList &skipPaths, const QString &excludePath)
+{
+    QStringList changed;
+    const QString key = oldName.toLower();
+    // [[old]], [[folder/old]], [[old#heading]], [[old|label]]
+    const QRegularExpression re(
+        QString(R"RE(\[\[(\s*(?:[^\]\|#/]*/)*)%1(\s*(?:#[^\]\|]*)?(?:\|[^\]]*)?)\]\])RE")
+            .arg(QRegularExpression::escape(oldName)),
+        QRegularExpression::CaseInsensitiveOption);
+
+    for (auto it = m_links.cbegin(); it != m_links.cend(); ++it) {
+        const QString &path = it.key();
+        if (path == excludePath || skipPaths.contains(path) || !it.value().contains(key))
+            continue;
+        QFile in(path);
+        if (!in.open(QIODevice::ReadOnly))
+            continue;
+        const QString text = QString::fromUtf8(in.readAll());
+        in.close();
+        // rebuild the text by hand (a "\\1" back-reference would break on names starting with a digit)
+        QString updated;
+        int last = 0;
+        auto matches = re.globalMatch(text);
+        while (matches.hasNext()) {
+            const auto m = matches.next();
+            updated += text.mid(last, int(m.capturedStart()) - last);
+            updated += QStringLiteral("[[") + m.captured(1) + newName + m.captured(2) + QStringLiteral("]]");
+            last = int(m.capturedEnd());
+        }
+        updated += text.mid(last);
+        if (updated == text)
+            continue;
+        QSaveFile out(path);
+        if (out.open(QIODevice::WriteOnly)) {
+            out.write(updated.toUtf8());
+            if (out.commit())
+                changed << path;
+        }
+    }
+    return changed;
 }

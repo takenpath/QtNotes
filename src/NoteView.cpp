@@ -2,10 +2,17 @@
 
 #include "MarkdownHighlighter.h"
 
+#include <QApplication>
 #include <QDesktopServices>
+#include <QFileInfo>
+#include <QLineEdit>
+#include <QSignalBlocker>
+#include <QTextDocument>
+#include <QVBoxLayout>
 #include <QFile>
 #include <QFontDatabase>
 #include <QMouseEvent>
+#include <QAbstractScrollArea>
 #include <QPlainTextEdit>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -16,6 +23,24 @@
 #include <QUrl>
 
 namespace {
+
+// QAbstractScrollArea::setViewportMargins is protected; these expose it so the text can sit
+// in a centered column while the scrollbar stays at the window edge (like Obsidian).
+class SideMarginEdit : public QPlainTextEdit
+{
+public:
+    using QPlainTextEdit::QPlainTextEdit;
+    void setSideMargins(int l, int r) { setViewportMargins(l, 0, r, 0); }
+};
+
+class SideMarginBrowser : public QTextBrowser
+{
+public:
+    using QTextBrowser::QTextBrowser;
+    void setSideMargins(int l, int r) { setViewportMargins(l, 0, r, 0); }
+};
+
+constexpr int kDocMargin = 12;     // inner padding of the text document
 
 const QRegularExpression &wikiRe()
 {
@@ -63,9 +88,18 @@ NoteView::NoteView(const QString &path, bool dark, QWidget *parent)
 {
     setChildrenCollapsible(false);
 
-    m_editor = new QPlainTextEdit;
-    m_preview = new QTextBrowser;
-    addWidget(m_editor);
+    // left pane: note title (like Obsidian's inline title) above the editor
+    m_editPane = new QWidget;
+    auto *paneLayout = new QVBoxLayout(m_editPane);
+    paneLayout->setContentsMargins(0, 0, 0, 0);
+    paneLayout->setSpacing(0);
+    m_title = new QLineEdit;
+    m_title->setFrame(false);
+    m_editor = new SideMarginEdit;
+    paneLayout->addWidget(m_title);
+    paneLayout->addWidget(m_editor, 1);
+    m_preview = new SideMarginBrowser;
+    addWidget(m_editPane);
     addWidget(m_preview);
     setStretchFactor(0, 1);
     setStretchFactor(1, 1);
@@ -76,14 +110,18 @@ NoteView::NoteView(const QString &path, bool dark, QWidget *parent)
     m_editor->setLineWrapMode(QPlainTextEdit::WidgetWidth);
     m_editor->setTabStopDistance(4 * QFontMetricsF(mono).horizontalAdvance(QLatin1Char(' ')));
     m_editor->setFrameShape(QFrame::NoFrame);
-    m_editor->document()->setDocumentMargin(20);
+    m_editor->document()->setDocumentMargin(kDocMargin);
+    m_editor->setBackgroundRole(QPalette::Base);       // fills the side margins too
+    m_editor->setAutoFillBackground(true);
 
     QFont body = m_preview->font();
     body.setPointSize(12);
     m_preview->setFont(body);
     m_preview->setFrameShape(QFrame::NoFrame);
     m_preview->setOpenLinks(false);
-    m_preview->document()->setDocumentMargin(20);
+    m_preview->document()->setDocumentMargin(kDocMargin);
+    m_preview->setBackgroundRole(QPalette::Base);
+    m_preview->setAutoFillBackground(true);
 
     m_highlighter = new MarkdownHighlighter(m_editor->document(), dark);
 
@@ -116,7 +154,25 @@ NoteView::NoteView(const QString &path, bool dark, QWidget *parent)
             QDesktopServices::openUrl(url);
     });
     m_editor->viewport()->installEventFilter(this);
+    m_preview->viewport()->installEventFilter(this);
+    m_editor->installEventFilter(this);        // resize -> recenter the text column
+    m_preview->installEventFilter(this);
 
+    // editing the title renames the note
+    resetTitle();
+    connect(m_title, &QLineEdit::returnPressed, this, &NoteView::focusEditor);
+    connect(m_title, &QLineEdit::editingFinished, this, [this] {
+        if (m_renaming)
+            return;
+        const QString name = m_title->text().trimmed();
+        if (name == QFileInfo(m_path).completeBaseName())
+            return;
+        m_renaming = true;
+        emit renameRequested(name);
+        m_renaming = false;
+    });
+
+    updateMargins();
     renderPreview();
 }
 
@@ -150,18 +206,39 @@ int NoteView::wordCount() const
 void NoteView::setMode(Mode mode)
 {
     m_mode = mode;
-    m_editor->setVisible(mode != Mode::PreviewOnly);
+    m_editPane->setVisible(mode != Mode::PreviewOnly);
     m_preview->setVisible(mode != Mode::EditorOnly);
     renderPreview();
 }
 
-void NoteView::setAutosave(bool on)
+void NoteView::applyOptions(const ViewOptions &o)
 {
-    m_autosave = on;
-    if (!on)
+    QFont mono = o.fontFamily.isEmpty() ? QFontDatabase::systemFont(QFontDatabase::FixedFont)
+                                        : QFont(o.fontFamily);
+    mono.setPointSize(o.fontSize);
+    m_editor->setFont(mono);
+    m_editor->setTabStopDistance(o.tabWidth * QFontMetricsF(mono).horizontalAdvance(QLatin1Char(' ')));
+    m_editor->setLineWrapMode(o.wrap ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
+
+    QFont body = m_preview->font();
+    body.setPointSize(o.previewSize);
+    m_preview->setFont(body);
+
+    QFont titleFont = QApplication::font();
+    titleFont.setPointSize(o.fontSize + 10);
+    titleFont.setBold(true);
+    m_title->setFont(titleFont);
+    m_title->setVisible(o.showTitle);
+    m_contentWidth = o.contentWidth;
+    updateMargins();
+
+    m_autosave = o.autosave;
+    m_saveTimer->setInterval(o.autosaveMs);
+    if (!m_autosave)
         m_saveTimer->stop();
     else if (isModified())
         m_saveTimer->start();
+    renderPreview();
 }
 
 void NoteView::applyTheme(bool dark)
@@ -173,6 +250,48 @@ void NoteView::applyTheme(bool dark)
 void NoteView::focusEditor()
 {
     m_editor->setFocus();
+}
+
+void NoteView::setPath(const QString &path)
+{
+    m_path = path;
+    resetTitle();
+}
+
+void NoteView::resetTitle()
+{
+    const QSignalBlocker block(m_title);
+    m_title->setText(QFileInfo(m_path).completeBaseName());
+}
+
+void NoteView::reloadFromDisk()
+{
+    QFile file(m_path);
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    m_editor->setPlainText(QString::fromUtf8(file.readAll()));
+    m_editor->document()->setModified(false);
+    renderPreview();
+}
+
+// Keep the text in a centered column of m_contentWidth pixels (readable line length).
+// Only the left/right viewport margins change, so the document itself is never touched.
+void NoteView::updateMargins()
+{
+    auto margin = [this](QAbstractScrollArea *w) {
+        const int pad = 16;
+        int avail = w->width() - 2 * w->frameWidth();
+        if (QScrollBar *sb = w->verticalScrollBar(); sb && sb->isVisible())
+            avail -= sb->width();
+        if (m_contentWidth <= 0 || avail <= m_contentWidth + 2 * pad)
+            return pad;
+        return (avail - m_contentWidth) / 2 - kDocMargin;
+    };
+    const int me = margin(m_editor);
+    static_cast<SideMarginEdit *>(m_editor)->setSideMargins(me, me);
+    m_title->setTextMargins(qMax(0, me + kDocMargin - 3), 18, me + kDocMargin, 4);
+    const int mp = margin(m_preview);
+    static_cast<SideMarginBrowser *>(m_preview)->setSideMargins(mp, mp);
 }
 
 void NoteView::renderPreview()
@@ -187,6 +306,8 @@ void NoteView::renderPreview()
 
 bool NoteView::eventFilter(QObject *obj, QEvent *ev)
 {
+    if (ev->type() == QEvent::Resize && (obj == m_editor || obj == m_preview))
+        updateMargins();
     // Ctrl+click on a [[wiki link]] in the editor follows it.
     if (obj == m_editor->viewport() && ev->type() == QEvent::MouseButtonPress) {
         auto *me = static_cast<QMouseEvent *>(ev);

@@ -1,6 +1,8 @@
 #include "MainWindow.h"
 
+#include "Icons.h"
 #include "Navigator.h"
+#include "PreferencesDialog.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -8,11 +10,14 @@
 #include <QCloseEvent>
 #include <QDate>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDockWidget>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFormLayout>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QKeyEvent>
@@ -27,7 +32,9 @@
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QStyle>
+#include <QTextStream>
 #include <QTabWidget>
+#include <QToolBar>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -64,6 +71,26 @@ bool isSubsequence(const QString &hay, const QString &needle)
             ++j;
     }
     return j == needle.size();
+}
+
+// settings value (0 split, 1 editor only, 2 preview only) -> layout mode
+NoteView::Mode modeFromSetting(int v)
+{
+    switch (v) {
+    case 0:  return NoteView::Mode::Split;
+    case 2:  return NoteView::Mode::PreviewOnly;
+    default: return NoteView::Mode::EditorOnly;
+    }
+}
+
+int modeIndex(NoteView::Mode m)            // index into MainWindow::m_modeActs
+{
+    switch (m) {
+    case NoteView::Mode::EditorOnly:  return 0;
+    case NoteView::Mode::Split:       return 1;
+    case NoteView::Mode::PreviewOnly: return 2;
+    }
+    return 0;
 }
 
 QPalette makePalette(bool dark)
@@ -104,19 +131,23 @@ MainWindow::MainWindow(const QString &vaultDir)
     setWindowTitle(QStringLiteral("QtNotes"));
 
     QSettings s;
-    m_dark = s.value(QStringLiteral("dark"), true).toBool();   // dark by default
-    m_autosave = s.value(QStringLiteral("autosave"), false).toBool();
+    m_cfg = Settings::load();
+    m_mode = modeFromSetting(m_cfg.viewMode);       // preview is off by default
 
     buildUi();
     buildMenus();
-    setTheme(m_dark);
+    buildRibbon();
+    setTheme(m_cfg.dark);
+    m_nav->setShowNumbers(m_cfg.showNumbers);
 
     restoreGeometry(s.value(QStringLiteral("geometry")).toByteArray());
     restoreState(s.value(QStringLiteral("state")).toByteArray());
 
     // The app always opens first. A vault is reopened only if one was used before
     // (or passed on the command line); otherwise you pick one from the sidebar.
-    QString dir = vaultDir.isEmpty() ? s.value(QStringLiteral("vault")).toString() : vaultDir;
+    QString dir = vaultDir;
+    if (dir.isEmpty() && m_cfg.reopenLastVault)
+        dir = s.value(QStringLiteral("vault")).toString();
     if (!dir.isEmpty() && QDir(dir).exists())
         openVault(dir);
     else
@@ -148,19 +179,42 @@ void MainWindow::buildUi()
     m_emptyHint = new QLabel;
     m_emptyHint->setAlignment(Qt::AlignCenter);
     m_emptyHint->setWordWrap(true);
-    m_emptyOpen = new QPushButton(tr("Open folder as vault…"));
-    m_emptyCreate = new QPushButton(tr("Create new vault…"));
-    connect(m_emptyOpen, &QPushButton::clicked, this, &MainWindow::chooseVault);
-    connect(m_emptyCreate, &QPushButton::clicked, this, &MainWindow::createVault);
-    auto *btnRow = new QHBoxLayout;
-    btnRow->addStretch();
-    btnRow->addWidget(m_emptyOpen);
-    btnRow->addWidget(m_emptyCreate);
-    btnRow->addStretch();
+    auto makeCard = [this](const QString &title, const QString &desc, const QString &button,
+                           void (MainWindow::*slot)()) {
+        auto *card = new QFrame;
+        card->setFrameShape(QFrame::StyledPanel);
+        card->setFixedWidth(260);
+        auto *cl = new QVBoxLayout(card);
+        auto *t = new QLabel(title);
+        QFont f = t->font();
+        f.setBold(true);
+        f.setPointSize(f.pointSize() + 2);
+        t->setFont(f);
+        auto *d = new QLabel(desc);
+        d->setWordWrap(true);
+        d->setAlignment(Qt::AlignTop);
+        auto *b = new QPushButton(button);
+        connect(b, &QPushButton::clicked, this, slot);
+        cl->addWidget(t);
+        cl->addWidget(d, 1);
+        cl->addWidget(b);
+        return card;
+    };
+    m_emptyCards = new QWidget;
+    auto *cards = new QHBoxLayout(m_emptyCards);
+    cards->addStretch();
+    cards->addWidget(makeCard(tr("Create new vault"),
+                              tr("Make a brand-new, empty folder for your notes."),
+                              tr("Create vault…"), &MainWindow::createVault));
+    cards->addWidget(makeCard(tr("Open existing folder"),
+                              tr("Use a folder you already have, for example one that already contains markdown files."),
+                              tr("Select folder…"), &MainWindow::chooseVault));
+    cards->addStretch();
     el->addStretch();
     el->addWidget(m_emptyTitle);
     el->addWidget(m_emptyHint);
-    el->addLayout(btnRow);
+    el->addSpacing(12);
+    el->addWidget(m_emptyCards);
     el->addStretch();
 
     m_stack = new QStackedWidget;
@@ -197,6 +251,10 @@ void MainWindow::buildUi()
     connect(m_nav, &Navigator::fileActivated, this, &MainWindow::openNote);
     connect(m_nav, &Navigator::newNoteRequested, this, &MainWindow::newNote);
     connect(m_nav, &Navigator::newFolderRequested, this, &MainWindow::newFolder);
+    connect(m_nav, &Navigator::openInNewTabRequested, this, &MainWindow::openNote);
+    connect(m_nav, &Navigator::renameRequested, this, &MainWindow::renameEntry);
+    connect(m_nav, &Navigator::duplicateRequested, this, &MainWindow::duplicateEntry);
+    connect(m_nav, &Navigator::deleteRequested, this, &MainWindow::deleteEntry);
 
     sl->addWidget(m_vaultBtn);
     sl->addWidget(m_nav, 1);
@@ -207,6 +265,7 @@ void MainWindow::buildUi()
     files->setWidget(side);
     files->setMinimumWidth(190);
     addDockWidget(Qt::LeftDockWidgetArea, files);
+    m_files = files;
 
     // Right: backlinks
     m_backlinks = new QListWidget;
@@ -229,29 +288,29 @@ void MainWindow::buildMenus()
     QMenu *file = menuBar()->addMenu(tr("&File"));
     file->addAction(tr("&New Note"), QKeySequence::New, this, &MainWindow::newNote);
     file->addAction(tr("New &Folder"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), this, &MainWindow::newFolder);
-    file->addAction(tr("&Daily Note"), QKeySequence(Qt::CTRL | Qt::Key_D), this, &MainWindow::openDailyNote);
     file->addAction(tr("&Quick Switcher…"), QKeySequence(Qt::CTRL | Qt::Key_O), this, &MainWindow::quickSwitcher);
     file->addSeparator();
-    file->addAction(tr("&Vaults…"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O), this, &MainWindow::showVaultMenu);
+    file->addAction(tr("S&witch Vault…"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O), this, &MainWindow::showVaultMenu);
+    file->addAction(tr("Create New &Vault…"), this, &MainWindow::createVault);
+    file->addAction(tr("Open E&xisting Folder as Vault…"), this, &MainWindow::chooseVault);
     file->addAction(tr("&Save"), QKeySequence::Save, this, [this] {
         if (auto *v = currentView())
             v->save();
     });
-    QAction *autosave = file->addAction(tr("&Autosave"));
-    autosave->setCheckable(true);
-    autosave->setChecked(m_autosave);
-    connect(autosave, &QAction::toggled, this, [this](bool on) {
-        m_autosave = on;
-        QSettings().setValue(QStringLiteral("autosave"), on);
-        for (int i = 0; i < m_tabs->count(); ++i) {
-            if (auto *v = qobject_cast<NoteView *>(m_tabs->widget(i)))
-                v->setAutosave(on);
-        }
+    m_autosaveAct = file->addAction(tr("&Autosave"));
+    m_autosaveAct->setCheckable(true);
+    m_autosaveAct->setChecked(m_cfg.autosave);
+    connect(m_autosaveAct, &QAction::toggled, this, [this](bool on) {
+        m_cfg.autosave = on;
+        Settings::save(m_cfg);
+        applyToViews();
     });
     file->addAction(tr("&Close Tab"), QKeySequence::Close, this, [this] {
         if (m_tabs->count())
             closeTab(m_tabs->currentIndex());
     });
+    file->addSeparator();
+    file->addAction(tr("&Preferences…"), QKeySequence(Qt::CTRL | Qt::Key_Comma), this, &MainWindow::openPreferences);
     file->addSeparator();
     file->addAction(tr("&Quit"), QKeySequence::Quit, this, &QWidget::close);
 
@@ -273,26 +332,45 @@ void MainWindow::buildMenus()
 
     QMenu *view = menuBar()->addMenu(tr("&View"));
     view->addAction(tr("Cycle Editor / Split / Preview"), QKeySequence(Qt::CTRL | Qt::Key_E), this, &MainWindow::cycleMode);
+    QMenu *layout = view->addMenu(tr("Layout"));
+    auto *layoutGroup = new QActionGroup(this);
+    const struct { const char *label; NoteView::Mode mode; } layouts[] = {
+        {QT_TR_NOOP("Editor only"), NoteView::Mode::EditorOnly},
+        {QT_TR_NOOP("Editor and preview"), NoteView::Mode::Split},
+        {QT_TR_NOOP("Preview only"), NoteView::Mode::PreviewOnly},
+    };
+    for (const auto &l : layouts) {
+        QAction *a = layout->addAction(tr(l.label));
+        a->setCheckable(true);
+        a->setChecked(m_mode == l.mode);
+        layoutGroup->addAction(a);
+        m_modeActs[modeIndex(l.mode)] = a;
+        const NoteView::Mode mode = l.mode;
+        connect(a, &QAction::triggered, this, [this, mode] { setViewMode(mode); });
+    }
     view->addSeparator();
+    m_sideAct = new QAction(tr("Collapse sidebar"), this);
+    m_sideAct->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_B));
+    m_sideAct->setToolTip(tr("Collapse sidebar"));
+    connect(m_sideAct, &QAction::triggered, this, [this] { m_files->setVisible(!m_files->isVisible()); });
+    view->addAction(m_sideAct);
     for (auto *dock : findChildren<QDockWidget *>()) {
-        QAction *t = dock->toggleViewAction();
-        if (dock->objectName() == QLatin1String("filesDock"))
-            t->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_B));
-        view->addAction(t);
+        if (dock->objectName() != QLatin1String("filesDock"))
+            view->addAction(dock->toggleViewAction());
     }
     view->addSeparator();
     QMenu *theme = view->addMenu(tr("Theme"));
     auto *group = new QActionGroup(this);
-    QAction *dark = theme->addAction(tr("Dark"));
-    QAction *light = theme->addAction(tr("Light"));
-    for (QAction *a : {dark, light}) {
+    m_darkAct = theme->addAction(tr("Dark"));
+    m_lightAct = theme->addAction(tr("Light"));
+    for (QAction *a : {m_darkAct, m_lightAct}) {
         a->setCheckable(true);
         group->addAction(a);
     }
-    dark->setChecked(m_dark);
-    light->setChecked(!m_dark);
-    connect(dark, &QAction::triggered, this, [this] { setTheme(true); });
-    connect(light, &QAction::triggered, this, [this] { setTheme(false); });
+    m_darkAct->setChecked(m_cfg.dark);
+    m_lightAct->setChecked(!m_cfg.dark);
+    connect(m_darkAct, &QAction::triggered, this, [this] { setTheme(true); });
+    connect(m_lightAct, &QAction::triggered, this, [this] { setTheme(false); });
 }
 
 // ---------- vaults ----------
@@ -321,6 +399,7 @@ void MainWindow::rememberVault(const QString &dir)
 void MainWindow::showVaultMenu()
 {
     QMenu menu(this);
+    menu.addSection(tr("Your vaults"));
     const QStringList vaults = knownVaults();
     for (const QString &dir : vaults) {
         QAction *a = menu.addAction(QFileInfo(dir).fileName());
@@ -330,34 +409,80 @@ void MainWindow::showVaultMenu()
     }
     if (vaults.isEmpty())
         menu.addAction(tr("(no vaults yet)"))->setEnabled(false);
-    menu.addSeparator();
-    menu.addAction(tr("Open folder as vault…"), this, &MainWindow::chooseVault);
+    menu.addSection(tr("Add a vault"));
     menu.addAction(tr("Create new vault…"), this, &MainWindow::createVault);
+    menu.addAction(tr("Open existing folder…"), this, &MainWindow::chooseVault);
     menu.exec(m_vaultBtn->mapToGlobal(QPoint(0, m_vaultBtn->height())));
 }
 
+// "Select folder": use a folder that already exists.
 void MainWindow::chooseVault()
 {
-    const QString start = m_vault.root().isEmpty() ? QDir::homePath() : m_vault.root();
-    const QString dir = QFileDialog::getExistingDirectory(this, tr("Choose a folder to use as vault"), start);
+    const QString start = m_vault.root().isEmpty() ? QDir::homePath() : QFileInfo(m_vault.root()).absolutePath();
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, tr("Select an existing folder to use as a vault"), start);
     if (!dir.isEmpty())
         openVault(dir);
 }
 
+// "Create": make a new, empty vault folder (name + location).
 void MainWindow::createVault()
 {
-    const QString parent = QFileDialog::getExistingDirectory(
-        this, tr("Where should the new vault folder be created?"), QDir::homePath());
-    if (parent.isEmpty())
-        return;
-    bool ok = false;
-    const QString name = Vault::sanitizeName(QInputDialog::getText(
-        this, tr("New vault"), tr("Vault name:"), QLineEdit::Normal, QStringLiteral("Notes"), &ok));
-    if (!ok || name.isEmpty())
-        return;
-    const QString path = QDir(parent).filePath(name);
-    if (QDir().mkpath(path))
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Create new vault"));
+    dlg.setMinimumWidth(460);
+    auto *form = new QFormLayout;
+    auto *name = new QLineEdit(QStringLiteral("Notes"));
+    auto *location = new QLineEdit(QDir::homePath());
+    auto *browse = new QPushButton(tr("Browse…"));
+    auto *locRow = new QHBoxLayout;
+    locRow->addWidget(location, 1);
+    locRow->addWidget(browse);
+    auto *result = new QLabel;
+    result->setWordWrap(true);
+    form->addRow(tr("Vault name"), name);
+    form->addRow(tr("Location"), locRow);
+    form->addRow(QString(), result);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    QPushButton *create = buttons->addButton(tr("Create"), QDialogButtonBox::AcceptRole);
+    auto *lay = new QVBoxLayout(&dlg);
+    lay->addLayout(form);
+    lay->addWidget(buttons);
+
+    auto update = [&] {
+        const QString clean = Vault::sanitizeName(name->text());
+        const QString path = QDir(location->text()).filePath(clean);
+        create->setEnabled(!clean.isEmpty() && !location->text().trimmed().isEmpty());
+        result->setText(tr("A new folder will be created at:\n%1").arg(QDir::toNativeSeparators(path)));
+    };
+    connect(name, &QLineEdit::textChanged, &dlg, update);
+    connect(location, &QLineEdit::textChanged, &dlg, update);
+    connect(browse, &QPushButton::clicked, &dlg, [&] {
+        const QString d = QFileDialog::getExistingDirectory(&dlg, tr("Choose where to create the vault"), location->text());
+        if (!d.isEmpty())
+            location->setText(d);
+    });
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    update();
+
+    while (dlg.exec() == QDialog::Accepted) {
+        const QString path = QDir(location->text()).filePath(Vault::sanitizeName(name->text()));
+        if (QDir(path).exists()) {
+            QMessageBox::warning(this, tr("Folder already exists"),
+                                 tr("A folder with this name already exists there.\n"
+                                    "Pick another name, or use \"Open existing folder\" to use it as a vault."));
+            continue;
+        }
+        if (!QDir().mkpath(path)) {
+            QMessageBox::warning(this, tr("Could not create vault"),
+                                 tr("The folder could not be created. Check the location and your permissions."));
+            continue;
+        }
         openVault(path);
+        return;
+    }
 }
 
 void MainWindow::openVault(const QString &dir)
@@ -402,11 +527,13 @@ Everything stays on your computer. No account, no internet.
 ## Getting around
 
 - The button at the top of the sidebar shows the current vault. Click it to switch vaults.
+- Right-click a file or folder in the sidebar to rename, copy, pin, delete or open it in a new tab.
+- The note title above the text is editable: change it to rename the note.
 - **Ctrl+1…9**: at the vault root this opens the Nth *folder*; inside a folder it opens the Nth *note*.
 - **Ctrl+0** (or Backspace in the list) goes to the parent folder.
 - **Ctrl+Tab** / **Ctrl+Shift+Tab** switch between open notes.
 - **Ctrl+N** new note, **Ctrl+Shift+N** new folder, **Ctrl+O** quick switcher, **Ctrl+D** daily note.
-- **Ctrl+E** cycles split / editor / preview, **Ctrl+B** hides the sidebar.
+- **Ctrl+E** cycles editor only / editor + preview / preview only (the preview is off by default). **Ctrl+B** (or the first icon on the left edge) collapses the sidebar.
 - **Ctrl+S** saves. QtNotes asks before you close a note with unsaved changes (turn on *Autosave* in the File menu if you prefer).
 
 ## Links
@@ -466,13 +593,17 @@ void MainWindow::openNote(const QString &path)
         return;
     }
 
-    auto *view = new NoteView(path, m_dark);
+    auto *view = new NoteView(path, m_cfg.dark);
     view->setMode(m_mode);
-    view->setAutosave(m_autosave);
+    view->applyOptions(viewOptions());
     connect(view, &NoteView::linkActivated, this, &MainWindow::openLink);
     connect(view, &NoteView::modifiedChanged, this, [this, view] { updateTabTitle(view); });
     connect(view, &NoteView::saved, this, [this](const QString &p) { m_vault.updateFile(p); });
     connect(view, &NoteView::textEdited, this, &MainWindow::updateStatus);
+    connect(view, &NoteView::renameRequested, this, [this, view](const QString &name) {
+        if (!renameTo(view->path(), name))
+            view->resetTitle();
+    });
 
     const int idx = m_tabs->addTab(view, Vault::titleOf(path));
     m_tabs->setTabToolTip(idx, m_vault.relativePath(path));
@@ -518,15 +649,6 @@ void MainWindow::newFolder()
         return;
     m_nav->refresh();
     m_nav->setCurrentDir(path);         // select and expand the new folder
-}
-
-void MainWindow::openDailyNote()
-{
-    if (m_vault.root().isEmpty())
-        return;
-    const QString path = m_vault.createNote(QDate::currentDate().toString(Qt::ISODate));
-    m_nav->refresh();
-    openNote(path);
 }
 
 void MainWindow::quickSwitcher()
@@ -643,25 +765,326 @@ void MainWindow::cycleTab(int delta)
 void MainWindow::cycleMode()
 {
     switch (m_mode) {
-    case NoteView::Mode::Split:       m_mode = NoteView::Mode::EditorOnly;  break;
-    case NoteView::Mode::EditorOnly:  m_mode = NoteView::Mode::PreviewOnly; break;
-    case NoteView::Mode::PreviewOnly: m_mode = NoteView::Mode::Split;       break;
+    case NoteView::Mode::EditorOnly:  setViewMode(NoteView::Mode::Split);       break;
+    case NoteView::Mode::Split:       setViewMode(NoteView::Mode::PreviewOnly); break;
+    case NoteView::Mode::PreviewOnly: setViewMode(NoteView::Mode::EditorOnly);  break;
     }
+}
+
+void MainWindow::setViewMode(NoteView::Mode mode)
+{
+    m_mode = mode;
+    if (QAction *a = m_modeActs[modeIndex(mode)])
+        a->setChecked(true);
     for (int i = 0; i < m_tabs->count(); ++i) {
         if (auto *v = qobject_cast<NoteView *>(m_tabs->widget(i)))
-            v->setMode(m_mode);
+            v->setMode(mode);
     }
 }
 
 void MainWindow::setTheme(bool dark)
 {
-    m_dark = dark;
-    QSettings().setValue(QStringLiteral("dark"), dark);
+    m_cfg.dark = dark;
+    Settings::save(m_cfg);
     QApplication::setPalette(makePalette(dark));
+    m_nav->setDark(dark);
+    updateRibbonIcons();
     for (int i = 0; i < m_tabs->count(); ++i) {
         if (auto *v = qobject_cast<NoteView *>(m_tabs->widget(i)))
             v->applyTheme(dark);
     }
+}
+
+ViewOptions MainWindow::viewOptions() const
+{
+    ViewOptions o;
+    o.fontFamily = m_cfg.editorFont;
+    o.fontSize = m_cfg.editorFontSize;
+    o.previewSize = m_cfg.previewFontSize;
+    o.wrap = m_cfg.wrap;
+    o.tabWidth = m_cfg.tabWidth;
+    o.contentWidth = m_cfg.contentWidth;
+    o.showTitle = m_cfg.showTitle;
+    o.autosave = m_cfg.autosave;
+    o.autosaveMs = m_cfg.autosaveSeconds * 1000;
+    return o;
+}
+
+void MainWindow::applyToViews()
+{
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        if (auto *v = qobject_cast<NoteView *>(m_tabs->widget(i)))
+            v->applyOptions(viewOptions());
+    }
+}
+
+void MainWindow::openPreferences()
+{
+    PreferencesDialog dlg(m_cfg, this);
+    if (dlg.exec() == QDialog::Accepted)
+        applyPreferences(dlg.values());
+}
+
+void MainWindow::applyPreferences(const Settings::Values &v)
+{
+    const bool layoutChanged = v.viewMode != m_cfg.viewMode;
+    m_cfg = v;
+    Settings::save(m_cfg);
+
+    setTheme(m_cfg.dark);
+    m_darkAct->setChecked(m_cfg.dark);
+    m_lightAct->setChecked(!m_cfg.dark);
+    m_autosaveAct->setChecked(m_cfg.autosave);
+    m_nav->setShowNumbers(m_cfg.showNumbers);
+    applyToViews();
+    if (layoutChanged)
+        setViewMode(modeFromSetting(m_cfg.viewMode));
+}
+
+// ---------- ribbon (icon strip on the left edge) ----------
+
+void MainWindow::buildRibbon()
+{
+    m_ribbon = new QToolBar(tr("Ribbon"), this);
+    m_ribbon->setObjectName(QStringLiteral("ribbon"));
+    m_ribbon->setMovable(false);
+    m_ribbon->setFloatable(false);
+    m_ribbon->setIconSize(QSize(22, 22));
+    m_ribbon->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_ribbon->setContextMenuPolicy(Qt::PreventContextMenu);
+    addToolBar(Qt::LeftToolBarArea, m_ribbon);
+
+    m_ribbonNote = new QAction(tr("New note"), this);
+    m_ribbonNote->setToolTip(tr("New note (Ctrl+N)"));
+    connect(m_ribbonNote, &QAction::triggered, this, &MainWindow::newNote);
+    m_ribbonFolder = new QAction(tr("New folder"), this);
+    m_ribbonFolder->setToolTip(tr("New folder (Ctrl+Shift+N)"));
+    connect(m_ribbonFolder, &QAction::triggered, this, &MainWindow::newFolder);
+    m_ribbonFind = new QAction(tr("Quick switcher"), this);
+    m_ribbonFind->setToolTip(tr("Quick switcher (Ctrl+O)"));
+    connect(m_ribbonFind, &QAction::triggered, this, &MainWindow::quickSwitcher);
+
+    m_ribbon->addAction(m_sideAct);
+    m_ribbon->addSeparator();
+    m_ribbon->addAction(m_ribbonNote);
+    m_ribbon->addAction(m_ribbonFolder);
+    m_ribbon->addAction(m_ribbonFind);
+
+    // the first button reads "Collapse sidebar" or "Expand sidebar"
+    connect(m_files, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+        m_sideAct->setText(visible ? tr("Collapse sidebar") : tr("Expand sidebar"));
+        m_sideAct->setToolTip(m_sideAct->text() + QStringLiteral(" (Ctrl+B)"));
+    });
+}
+
+void MainWindow::updateRibbonIcons()
+{
+    if (!m_ribbon)
+        return;
+    // taken from the theme palette directly (the widget's own palette may not be updated yet)
+    const QColor c = makePalette(m_cfg.dark).color(QPalette::WindowText);
+    m_sideAct->setIcon(Icons::sidebar(c));
+    m_ribbonNote->setIcon(Icons::newNote(c));
+    m_ribbonFolder->setIcon(Icons::newFolder(c));
+    m_ribbonFind->setIcon(Icons::search(c));
+}
+
+// ---------- rename / copy / delete ----------
+
+bool MainWindow::saveViewsUnder(const QString &path)
+{
+    const QString p = QDir::cleanPath(path);
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        auto *v = qobject_cast<NoteView *>(m_tabs->widget(i));
+        if (!v)
+            continue;
+        const QString vp = QDir::cleanPath(v->path());
+        if ((vp == p || vp.startsWith(p + QLatin1Char('/'))) && !maybeSave(v))
+            return false;
+    }
+    return true;
+}
+
+void MainWindow::renameEntry(const QString &path)
+{
+    const QFileInfo fi(path);
+    const bool isDir = fi.isDir();
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, tr("Rename"),
+                                               isDir ? tr("Folder name:") : tr("Note name:"),
+                                               QLineEdit::Normal,
+                                               isDir ? fi.fileName() : fi.completeBaseName(), &ok);
+    if (ok)
+        renameTo(path, name);
+}
+
+// Renames a note or folder on disk, keeping open tabs, pins and [[links]] in sync.
+bool MainWindow::renameTo(const QString &path, const QString &rawName)
+{
+    const QFileInfo fi(path);
+    const bool isDir = fi.isDir();
+    const QString oldName = isDir ? fi.fileName() : fi.completeBaseName();
+    const QString name = Vault::sanitizeName(rawName);
+    if (name.isEmpty())
+        return false;
+    if (name == oldName)
+        return true;
+
+    const QString oldPath = QDir::cleanPath(path);
+    const QString newPath = QDir::cleanPath(QDir(fi.absolutePath()).filePath(isDir ? name : name + QStringLiteral(".md")));
+    if (QFileInfo::exists(newPath) && newPath.compare(oldPath, Qt::CaseInsensitive) != 0) {
+        QMessageBox::warning(this, tr("Name already used"),
+                             tr("There is already an item called \"%1\" in this folder.").arg(name));
+        return false;
+    }
+    if (!saveViewsUnder(oldPath))
+        return false;
+
+    const bool ok = isDir ? QDir().rename(oldPath, newPath) : QFile::rename(oldPath, newPath);
+    if (!ok) {
+        QMessageBox::warning(this, tr("Could not rename"), tr("The item could not be renamed."));
+        return false;
+    }
+
+    // notes with unsaved edits are left alone (they keep their old links)
+    QStringList modified;
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        auto *v = qobject_cast<NoteView *>(m_tabs->widget(i));
+        if (v && v->isModified())
+            modified << v->path();
+    }
+
+    // open tabs follow the renamed item
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        auto *v = qobject_cast<NoteView *>(m_tabs->widget(i));
+        if (!v)
+            continue;
+        const QString vp = QDir::cleanPath(v->path());
+        if (vp == oldPath || vp.startsWith(oldPath + QLatin1Char('/'))) {
+            v->setPath(newPath + vp.mid(oldPath.size()));
+            m_tabs->setTabText(i, Vault::titleOf(v->path()));
+        }
+    }
+
+    // other notes that link to a renamed note get their [[links]] updated
+    if (!isDir) {
+        const QStringList changed = m_vault.rewriteLinks(oldName, name, modified, oldPath);
+        for (const QString &c : changed) {
+            if (NoteView *v = viewForPath(c))
+                v->reloadFromDisk();
+        }
+    }
+
+    m_nav->pathChanged(oldPath, newPath);
+    m_vault.rescan();
+    m_nav->refresh();
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        if (auto *v = qobject_cast<NoteView *>(m_tabs->widget(i)))
+            m_tabs->setTabToolTip(i, m_vault.relativePath(v->path()));
+    }
+    if (NoteView *cur = currentView())
+        m_nav->setActivePath(cur->path());
+    refreshBacklinks();
+    return true;
+}
+
+namespace {
+
+QString uniqueCopyPath(const QFileInfo &fi)
+{
+    const bool dir = fi.isDir();
+    const QString base = dir ? fi.fileName() : fi.completeBaseName();
+    const QString suffix = dir ? QString() : QStringLiteral(".md");
+    const QDir parent(fi.absolutePath());
+    for (int n = 1;; ++n) {
+        const QString name = base + (n == 1 ? QStringLiteral(" copy") : QStringLiteral(" copy %1").arg(n));
+        const QString candidate = parent.filePath(name + suffix);
+        if (!QFileInfo::exists(candidate))
+            return candidate;
+    }
+}
+
+bool copyDir(const QString &src, const QString &dst)
+{
+    if (!QDir().mkpath(dst))
+        return false;
+    const auto entries = QDir(src).entryInfoList(
+        QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::NoSymLinks);
+    for (const QFileInfo &e : entries) {
+        const QString to = QDir(dst).filePath(e.fileName());
+        if (e.isDir()) {
+            if (!copyDir(e.absoluteFilePath(), to))
+                return false;
+        } else if (!QFile::copy(e.absoluteFilePath(), to)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+void MainWindow::duplicateEntry(const QString &path)
+{
+    if (!saveViewsUnder(path))            // copy what is on disk, so ask about unsaved edits first
+        return;
+    const QFileInfo fi(path);
+    const QString target = uniqueCopyPath(fi);
+    const bool ok = fi.isDir() ? copyDir(path, target) : QFile::copy(path, target);
+    if (!ok) {
+        QMessageBox::warning(this, tr("Could not copy"), tr("The copy could not be created."));
+        return;
+    }
+    m_vault.rescan();
+    m_nav->refresh();
+}
+
+void MainWindow::deleteEntry(const QString &path)
+{
+    const QFileInfo fi(path);
+    const bool isDir = fi.isDir();
+    const QString label = isDir ? fi.fileName() : fi.completeBaseName();
+
+    QMessageBox box(this);
+    box.setIcon(QMessageBox::Warning);
+    box.setWindowTitle(tr("Delete"));
+    box.setText(tr("Delete \"%1\"?").arg(label));
+    box.setInformativeText(isDir ? tr("The folder and everything in it will be moved to the trash.")
+                                 : tr("The note will be moved to the trash."));
+    QPushButton *del = box.addButton(tr("Delete"), QMessageBox::DestructiveRole);
+    box.addButton(QMessageBox::Cancel);
+    box.setDefaultButton(QMessageBox::Cancel);
+    box.exec();
+    if (box.clickedButton() != del)
+        return;
+
+    bool removed = QFile::moveToTrash(path);
+    if (!removed) {
+        const auto answer = QMessageBox::question(
+            this, tr("No trash available"),
+            tr("\"%1\" could not be moved to the trash. Delete it permanently?").arg(label),
+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (answer != QMessageBox::Yes)
+            return;
+        removed = isDir ? QDir(path).removeRecursively() : QFile::remove(path);
+        if (!removed) {
+            QMessageBox::warning(this, tr("Could not delete"), tr("The item could not be deleted."));
+            return;
+        }
+    }
+
+    // close tabs of deleted notes (their content is gone, nothing to save)
+    const QString p = QDir::cleanPath(path);
+    for (int i = m_tabs->count() - 1; i >= 0; --i) {
+        auto *v = qobject_cast<NoteView *>(m_tabs->widget(i));
+        const QString vp = v ? QDir::cleanPath(v->path()) : QString();
+        if (v && (vp == p || vp.startsWith(p + QLatin1Char('/'))))
+            removeTabAt(i);
+    }
+    m_nav->pathRemoved(path);
+    m_vault.rescan();
+    m_nav->refresh();
+    updateCentral();
 }
 
 // ---------- UI state ----------
@@ -677,8 +1100,7 @@ void MainWindow::updateCentral()
         ? tr("Pick a note in the sidebar, or press Ctrl+O to search, Ctrl+N for a new note.")
         : tr("A vault is just a folder on your computer where your notes live. "
              "Pick one below, or click the vault button in the top-left corner."));
-    m_emptyOpen->setVisible(!hasVault);
-    m_emptyCreate->setVisible(!hasVault);
+    m_emptyCards->setVisible(!hasVault);
     if (!hasVault)
         setVaultButton(tr("Select vault"), tr("Click to choose a vault"));
     updateStatus();

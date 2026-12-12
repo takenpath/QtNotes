@@ -1,8 +1,10 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QSet>
 #include <QWidget>
 
+class TreeDelegate;
 class QLabel;
 class QPushButton;
 class QToolButton;
@@ -29,11 +31,23 @@ public:
     void refresh();                            // rebuild the tree, keeping expanded folders
     void activateNumber(int n);                // 1..9
     void setActivePath(const QString &path);   // highlights the open note, makes its folder current
+    void setShowNumbers(bool on);              // number badges on the right (never move the text)
+    void setDark(bool dark);                   // recolors the icons for the theme
+
+    // pinned items are listed first inside their folder; saved per vault
+    bool isPinned(const QString &path) const;
+    void setPinned(const QString &path, bool pinned);
+    void pathChanged(const QString &oldPath, const QString &newPath);   // after rename/move
+    void pathRemoved(const QString &path);                              // after delete
 
 signals:
     void fileActivated(const QString &path);
     void newNoteRequested();
     void newFolderRequested();
+    void openInNewTabRequested(const QString &path);
+    void renameRequested(const QString &path);
+    void duplicateRequested(const QString &path);
+    void deleteRequested(const QString &path);
 
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override;
@@ -42,12 +56,17 @@ private:
     enum Kind { KindFolder = 1, KindFile = 2 };
 
     void populate(QTreeWidgetItem *parent, const QString &dir, int depth);
+    void setCurrentDirInternal(const QString &dir, bool expand, bool scroll);
+    void onItemClicked(QTreeWidgetItem *item);
     QTreeWidgetItem *itemForPath(const QString &path) const;
     void expandAncestors(QTreeWidgetItem *item);
     void renumber();
     void updateHeader();
-    void selectCurrent();
-    void activateItem(QTreeWidgetItem *item);
+    void selectCurrent(bool scroll);
+    void showContextMenu(const QPoint &pos);
+    QIcon iconFor(int kind) const;
+    void loadPins();
+    void savePins() const;
 
     QString m_root;
     QString m_dir;
@@ -57,4 +76,11 @@ private:
     QPushButton *m_newNote = nullptr;
     QPushButton *m_newFolder = nullptr;
     QTreeWidget *m_tree = nullptr;
+    TreeDelegate *m_delegate = nullptr;
+    bool m_dark = true;
+    QIcon m_folderIcon;
+    QIcon m_fileIcon;
+    QSet<QString> m_pinned;                    // absolute, cleaned paths
+    QString m_lastClickPath;
+    QElapsedTimer m_clickTimer;
 };

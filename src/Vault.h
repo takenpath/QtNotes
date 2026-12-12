@@ -26,6 +26,10 @@ public:
     QString relativePath(const QString &path) const;
     QString createFolder(const QString &name, const QString &dir = QString());
 
+    // After renaming a note: rewrite [[oldName]] links in other notes. Returns the files changed.
+    QStringList rewriteLinks(const QString &oldName, const QString &newName,
+                             const QStringList &skipPaths, const QString &excludePath);
+
     static QString sanitizeName(const QString &name);
 
     static QString titleOf(const QString &path);

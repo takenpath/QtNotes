@@ -20,9 +20,18 @@ add_executable(qtnotes
     src/Vault.cpp
     src/Navigator.h
     src/Navigator.cpp
+    src/Icons.h
+    src/Icons.cpp
+    src/Settings.h
+    src/Settings.cpp
+    src/PreferencesDialog.h
+    src/PreferencesDialog.cpp
 )
 
 target_link_libraries(qtnotes PRIVATE Qt6::Widgets)
+
+# Windows: GUI app, no console window (ignored on Linux/macOS)
+set_target_properties(qtnotes PROPERTIES WIN32_EXECUTABLE ON)
 
 if(MSVC)
     target_compile_options(qtnotes PRIVATE /W4)
